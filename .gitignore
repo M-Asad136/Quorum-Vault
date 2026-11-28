@@ -1,0 +1,50 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# ---- Runtime data (local vault DB and HMAC pepper: never commit) ----
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+pepper.key
+
+# ---- Node / frontend ----
+node_modules/
+frontend/dist/
+.vite/
+npm-debug.log*
+
+# ---- Secrets / env ----
+.env
+.env.*
+!.env.example
+
+# ---- Editors / OS ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Local tooling ----
+.claude/
+*.log
+
+# ---- Course handouts and screenshots stay out of the public repo ----
+*.docx
+~$*
+Screenshot*.png
+
+# ---- Generated launch-video output (large, not part of the app) ----
+brag-output/
+brag-output-*/

@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quorum Vault Study Guide and Demo Prep</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+
+<section class="cover">
+  <div class="t">Quorum Vault</div>
+  <div class="st">Study Guide and Demo Preparation</div>
+  <hr>
+  <div class="meta">
+    Shamir's Secret Sharing (k-out-of-n) for a corporate emergency vault<br>
+    CS-3002 Information Security, Topic 9: Secret Sharing and Threshold Cryptography<br>
+    FAST-NUCES Islamabad<br>
+    Team: 24i-2122, 24i-2120, 24i-2089<br><br>
+    Concepts, code walkthrough, complete workflows, and demo questions with answers
+  </div>
+</section>
+
+<h1>Contents</h1>
+<div class="toc">
+  <div>1. How to use this guide</div>
+  <div>2. The project in one page</div>
+  <div>3. Concepts explained in detail</div>
+  <div>&nbsp;&nbsp;3.1 Secret sharing and threshold cryptography</div>
+  <div>&nbsp;&nbsp;3.2 Shamir's scheme step by step</div>
+  <div>&nbsp;&nbsp;3.3 A worked example you can do on paper</div>
+  <div>&nbsp;&nbsp;3.4 Lagrange interpolation</div>
+  <div>&nbsp;&nbsp;3.5 Why k-1 shares reveal nothing</div>
+  <div>&nbsp;&nbsp;3.6 Finite fields: GF(257) and GF(2^128)</div>
+  <div>&nbsp;&nbsp;3.7 Splitting a 256-bit key in two halves</div>
+  <div>&nbsp;&nbsp;3.8 AES-256-GCM and AAD</div>
+  <div>&nbsp;&nbsp;3.9 HMAC share tags and the pepper</div>
+  <div>&nbsp;&nbsp;3.10 Checksum vs HMAC</div>
+  <div>&nbsp;&nbsp;3.11 Constant-time comparison</div>
+  <div>&nbsp;&nbsp;3.12 CSPRNG vs PRNG</div>
+  <div>&nbsp;&nbsp;3.13 Epochs, rotation and revocation</div>
+  <div>&nbsp;&nbsp;3.14 Key fingerprint, wiping, tokens</div>
+  <div>&nbsp;&nbsp;3.15 Web security hardening</div>
+  <div>4. Architecture and file map</div>
+  <div>5. Database: what is stored and what is not</div>
+  <div>6. Complete workflows with code references</div>
+  <div>7. The Attack lab: how each attack is coded</div>
+  <div>8. Trade-offs and measured numbers</div>
+  <div>9. Threat model and limitations</div>
+  <div>10. Testing</div>
+  <div>11. Demo questions and answers</div>
+  <div>12. Demo script and checklist</div>
+  <div>13. One-page cheat sheet</div>
+</div>
+
+<!-- ============================================================ -->
+<h1>1. How to use this guide</h1>
+<p>This guide prepares you to present Quorum Vault and answer an examiner's questions. It has three jobs:</p>
+<ul>
+  <li><strong>Teach the concepts</strong> (Section 3) deeply enough that you can explain them on a whiteboard without the app.</li>
+  <li><strong>Map every concept to the exact file and function</strong> that implements it (Sections 4 to 7), so you can open the code and point when asked "where is this done?".</li>
+  <li><strong>Rehearse the questions</strong> (Section 11): 60 likely questions with model answers, from basic to tricky.</li>
+</ul>
+<p>The separate <em>Web App Tutorial</em> PDF shows every screen and button with screenshots. Use it to practise the live demo.</p>
+
+<div class="box"><span class="label">The 30-second pitch (memorise this)</span>
+A company has an emergency vault whose master key must never be held by one person. We encrypt the vault with a random AES-256 key, then split that key with Shamir's Secret Sharing into 5 shares, one per board member. Any 3 members submitting their shares together in a live, time-limited ceremony rebuild the key and open the vault. Any 2 learn mathematically nothing. Shares are authenticated with HMAC so a cheating member is caught, keys can be rotated so old shares are revoked, and an Attack lab demonstrates four real attacks against naive designs next to our fixes.</div>
+
+<h2>Running the app before the demo</h2>
+<pre>cd backend
+.venv\Scripts\python -m uvicorn app.main:app --port 8000
+# open http://localhost:8000       API docs: http://localhost:8000/api/docs
+# tests:  .venv\Scripts\python -m pytest -q      (16 passed)</pre>
+
+<!-- ============================================================ -->
+<h1>2. The project in one page</h1>
+<table>
+  <tr><th style="width:24%">Item</th><th>Answer</th></tr>
+  <tr><td>Problem</td><td>One person holding the master key is a single point of failure (they can leave, be bribed, be hacked, or lose it). We want "no one alone, but any 3 of 5 together".</td></tr>
+  <tr><td>Core idea</td><td>Shamir's (k, n) threshold scheme with k = 3, n = 5, protecting an AES-256-GCM key.</td></tr>
+  <tr><td>Backend</td><td>Python, FastAPI (REST + WebSocket), PyCryptodome (Shamir, AES-GCM, CSPRNG), Python <code>hmac</code>/<code>hashlib</code>, SQLite.</td></tr>
+  <tr><td>Frontend</td><td>React 19, Vite, Tailwind CSS v4, Motion (animations), React Router. Built into <code>frontend/dist</code> and served by the backend.</td></tr>
+  <tr><td>Main features</td><td>Create vault and deal shares; live unlock ceremony over WebSocket; share authentication; lockout; rotation and revocation; audit trail; Attack lab with 4 attacks; trade-off model and live benchmarks; security model page; guided tour.</td></tr>
+  <tr><td>Key lifecycle</td><td>Generate (CSPRNG), distribute (shares shown once), store (only ciphertext and tags on server), use (time-boxed ceremony), rotate/revoke (new key, new epoch), destroy (buffer wipe).</td></tr>
+  <tr><td>Deployment</td><td>One process: <code>uvicorn app.main:app</code>. Multi-stage <code>Dockerfile</code>, <code>render.yaml</code> for Render. Must run a <strong>single worker</strong> because ceremonies live in memory.</td></tr>
+  <tr><td>Tests</td><td>16 pytest tests: crypto correctness, full API flows, concurrency.</td></tr>
+</table>
+
+<h2>The big picture in one diagram</h2>
+<pre class="flow">
+   CREATE                                    STORE                         UNLOCK
+ ┌──────────┐  secret   ┌─────────────────────────────┐  ┌───────────────┐   3 shares  ┌───────────┐
+ │ Dealer   │ ────────► │ key = random 32 bytes        │  │ SQLite        │ ◄────────── │ Members   │
+ │ browser  │           │ ct  = AES-GCM(key, secret)   │─►│ ciphertext    │             │ (any 3)   │
+ └──────────┘           │ shares = Shamir.split(key)   │  │ nonce, tag    │             └───────────┘
+      ▲                 │ tag_i  = HMAC(pepper, share) │  │ HMAC tags     │                  │
+      │  5 shares, once │ wipe(key)                    │  │ audit log     │                  ▼
+      └─────────────────┴─────────────────────────────┘  │ NO key        │   verify HMAC, Shamir.combine,
+                                                          │ NO shares     │   AES-GCM decrypt, wipe key
+                                                          └───────────────┘   → plaintext to participants</pre>
+
+<!-- ============================================================ -->
+<h1>3. Concepts explained in detail</h1>
+
+<h2>3.1 Secret sharing and threshold cryptography</h2>
+<p><strong>Secret sharing</strong> means splitting a secret <em>s</em> into pieces called <em>shares</em>, given to different people, so that only authorised groups can rebuild <em>s</em>.</p>
+<p>A <strong>(k, n) threshold scheme</strong> has n shares, and:</p>
+<ul>
+  <li>any <strong>k or more</strong> shares rebuild the secret exactly (<em>correctness</em>);</li>
+  <li>any <strong>k - 1 or fewer</strong> shares give <strong>zero information</strong> about the secret (<em>perfect secrecy</em>).</li>
+</ul>
+<p><strong>Threshold cryptography</strong> is the wider field of spreading trust for a cryptographic operation (decrypting, signing) across several parties so that no single party is trusted alone.</p>
+
+<h3>Why not just cut the key into pieces?</h3>
+<p>Naive splitting (give person A the first 16 bytes and B the last 16 bytes) is weak:</p>
+<ul>
+  <li>Each piece <em>leaks</em> part of the key. A holder of half the key only needs to guess 128 bits instead of 256.</li>
+  <li>It is all-or-nothing: every piece is needed. If one person is unavailable, the vault is lost. There is no "any 3 of 5".</li>
+</ul>
+<p>XOR splitting (s = r1 XOR r2 XOR ... XOR rn) fixes the leak but is still n-of-n. Shamir gives both perfect secrecy <em>and</em> a flexible threshold.</p>
+
+<h2>3.2 Shamir's scheme step by step</h2>
+<p>Adi Shamir published this in 1979 ("How to Share a Secret"). It is based on one fact:</p>
+<div class="box"><span class="label">Key fact</span>A polynomial of degree k - 1 is uniquely determined by any k points on it. With only k - 1 points, every possible value at x = 0 is still possible.</div>
+<p>Example: a line (degree 1) needs 2 points. A parabola (degree 2) needs 3 points. With k = 3 we use a parabola.</p>
+
+<h3>Dealing (splitting)</h3>
+<ol class="steps">
+  <li>Let the secret be <em>s</em>. Choose k - 1 <strong>random</strong> coefficients a<sub>1</sub>, ..., a<sub>k-1</sub>.</li>
+  <li>Build the polynomial f(x) = s + a<sub>1</sub>x + a<sub>2</sub>x<sup>2</sup> + ... + a<sub>k-1</sub>x<sup>k-1</sup>. Note f(0) = s.</li>
+  <li>Give member i the share (i, f(i)) for i = 1, ..., n. The x-value i is public; the y-value f(i) is the secret part.</li>
+  <li>Throw away the polynomial and the secret.</li>
+</ol>
+<h3>Reconstruction (combining)</h3>
+<ol class="steps">
+  <li>Collect any k shares (x<sub>j</sub>, y<sub>j</sub>).</li>
+  <li>Use <strong>Lagrange interpolation</strong> to compute f(0), which is s.</li>
+</ol>
+<p>All arithmetic is done in a <strong>finite field</strong> (Section 3.6), not with ordinary real numbers.</p>
+
+<h2>3.3 A worked example you can do on paper</h2>
+<p>This uses the small prime field GF(257), the same one the Attack lab uses. All arithmetic is mod 257.</p>
+<p><strong>Setup:</strong> secret s = 42, k = 3, n = 5. Random coefficients a<sub>1</sub> = 219, a<sub>2</sub> = 216.</p>
+<p>f(x) = 42 + 219x + 216x<sup>2</sup> (mod 257)</p>
+<table>
+  <tr><th>Member</th><th>Computation</th><th>Share</th></tr>
+  <tr><td>1</td><td>42 + 219 + 216 = 477; 477 - 257 = 220</td><td>(1, 220)</td></tr>
+  <tr><td>2</td><td>42 + 438 + 864 = 1344; 1344 - 5x257 = 59</td><td>(2, 59)</td></tr>
+  <tr><td>3</td><td>42 + 657 + 1944 = 2643; 2643 - 10x257 = 73</td><td>(3, 73)</td></tr>
+</table>
+<p><strong>Reconstruct from shares 1, 2, 3.</strong> The Lagrange basis values at x = 0 are:</p>
+<pre>L1(0) = (0-2)(0-3) / ((1-2)(1-3)) = 6 / 2   =  3
+L2(0) = (0-1)(0-3) / ((2-1)(2-3)) = 3 / -1  = -3
+L3(0) = (0-1)(0-2) / ((3-1)(3-2)) = 2 / 2   =  1
+
+f(0) = 3(220) - 3(59) + 1(73) = 660 - 177 + 73 = 556
+556 mod 257 = 556 - 514 = 42   ✓ the secret</pre>
+<p>Here the divisions happened to be whole numbers. In general you divide by multiplying with the <strong>modular inverse</strong>, which the code computes as <code>pow(denom, P - 2, P)</code> (Fermat's little theorem: a<sup>p-2</sup> is the inverse of a mod a prime p). See <code>toy_field.py</code> line 41.</p>
+
+<h2>3.4 Lagrange interpolation</h2>
+<p>Given k points (x<sub>1</sub>, y<sub>1</sub>) ... (x<sub>k</sub>, y<sub>k</sub>), the unique polynomial of degree &lt; k through them is:</p>
+<pre>f(x) = Σ  y_j · L_j(x)        where   L_j(x) = Π_(m≠j)  (x - x_m) / (x_j - x_m)
+
+At x = 0:   s = f(0) = Σ  y_j · Π_(m≠j)  x_m / (x_m - x_j)</pre>
+<p>Each L<sub>j</sub> equals 1 at x<sub>j</sub> and 0 at every other x<sub>m</sub>, so the sum passes through every point. Cost: about k<sup>2</sup> multiplications and k field inversions. That is why our benchmark shows <strong>combine time grows with k</strong>, not n.</p>
+
+<h2>3.5 Why k - 1 shares reveal nothing (perfect secrecy)</h2>
+<p>Suppose an attacker holds k - 1 shares. Pick <em>any</em> candidate secret c. Add the point (0, c) to the k - 1 known points: now there are k points, and exactly one degree k - 1 polynomial goes through them. So <strong>every</strong> candidate c is consistent with exactly one polynomial. Because the dealer chose the coefficients uniformly at random, each of those polynomials was equally likely. The attacker's view is identical whatever the secret is. This is <strong>information-theoretic</strong> security: it holds even against an attacker with unlimited computing power.</p>
+<p>The Attack lab shows this with numbers: with 2 of 3 shares in GF(257), all <strong>257 of 257</strong> candidate secrets fit, giving a flat histogram (<code>toy_field.candidates_for</code>, <code>lab.threshold_privacy</code>). The test <code>test_toy_field_every_secret_consistent_with_k_minus_one_shares</code> proves it.</p>
+<div class="box tip"><span class="label">Exam phrasing</span>"Information-theoretically secure" (or "perfectly secret") means security does not depend on any hardness assumption. AES, by contrast, is "computationally secure": it is safe only because breaking it would take infeasible time.</div>
+
+<h2>3.6 Finite fields: GF(257) and GF(2^128)</h2>
+<p>A <strong>field</strong> is a set where you can add, subtract, multiply and divide (except by 0) with the usual rules. Shamir needs division for interpolation, so it must work in a field.</p>
+<ul>
+  <li><strong>Why not real numbers?</strong> Computers cannot represent them exactly (rounding errors), and shares would leak size and range information about the secret. In a finite field every value is equally likely and arithmetic is exact.</li>
+  <li><strong>GF(p)</strong> for a prime p: integers 0..p-1 with arithmetic mod p. We use p = 257 in the lab so numbers are small enough to enumerate (<code>backend/app/crypto/toy_field.py</code>, educational only).</li>
+  <li><strong>GF(2<sup>128</sup>)</strong>: elements are 128-bit strings, addition is XOR, multiplication is polynomial multiplication modulo an irreducible polynomial of degree 128. Each element is exactly 16 bytes. <strong>PyCryptodome's <code>Shamir</code> class works in GF(2<sup>128</sup>)</strong>, so secrets and shares are exactly 16 bytes.</li>
+</ul>
+<p>Shamir is an <em>ideal</em> scheme: each share is the same size as the secret. Our 32-byte key gives 32-byte share values.</p>
+
+<h2>3.7 Splitting a 256-bit key in two 16-byte halves</h2>
+<p>AES-256 needs a 32-byte key, but PyCryptodome's Shamir only takes 16-byte secrets. Our fix (<code>shamir_core.split_secret</code>, lines 48-59):</p>
+<pre><code>left  = Shamir.split(k, n, secret[:16])    # first 16 bytes
+right = Shamir.split(k, n, secret[16:])    # last 16 bytes
+for (i, lv), (j, rv) in zip(left, right):
+    if i != j: raise RuntimeError("share index mismatch")
+    shares.append(Share(i, lv + rv))       # member i gets 16 + 16 = 32 bytes</code></pre>
+<p>Both halves are split with independent random polynomials but the <strong>same x-coordinates</strong> (1..n), so member i receives one 32-byte value. To combine (<code>combine_shares</code>, lines 62-69) we split each share back into halves, run <code>Shamir.combine</code> on each half, and concatenate. Security is unchanged: each half is independently perfectly secret, so k - 1 shares reveal nothing about either half. This is the approach PyCryptodome's documentation recommends for longer secrets.</p>
+
+<h2>3.8 AES-256-GCM and Additional Authenticated Data (AAD)</h2>
+<p>Shamir protects the <em>key</em>. The vault <em>contents</em> are encrypted with that key using <strong>AES-256 in GCM mode</strong> (<code>backend/app/crypto/vault_crypto.py</code>).</p>
+<ul>
+  <li><strong>AES-256</strong>: block cipher with a 256-bit key; brute force needs about 2<sup>256</sup> trials.</li>
+  <li><strong>GCM (Galois/Counter Mode)</strong> is an <strong>AEAD</strong> mode (Authenticated Encryption with Associated Data). It gives confidentiality (counter-mode encryption) and integrity (a 16-byte authentication <em>tag</em> computed with GHASH).</li>
+  <li><strong>Nonce</strong>: 12 random bytes per encryption (<code>NONCE_LEN = 12</code>). It must never repeat under the same key. Here every vault and every rotation uses a fresh key, so reuse is not possible in practice.</li>
+  <li><strong><code>decrypt_and_verify</code></strong> raises <code>ValueError</code> if the key, nonce, ciphertext, tag or AAD is wrong. This is how we <strong>know</strong> a reconstructed key is correct: a wrong key fails loudly instead of returning garbage.</li>
+  <li><strong>No padding</strong>, so there is no padding-oracle attack (unlike CBC).</li>
+</ul>
+<h3>AAD binding</h3>
+<pre><code>def vault_aad(vault_id, epoch, k, n):
+    return f"quorum-vault|v1|{vault_id}|epoch={epoch}|k={k}|n={n}".encode()</code></pre>
+<p>The AAD is not encrypted but is authenticated by the tag. If someone with database access copies one vault's ciphertext into another vault row, or edits <code>k</code>, <code>n</code> or <code>epoch</code>, decryption fails. The ciphertext is cryptographically tied to its vault and its parameters.</p>
+
+<h2>3.9 HMAC share tags and the pepper</h2>
+<p>Plain Shamir has no way to detect a wrong share: interpolation happily produces a wrong key. A malicious member could submit a modified share and block every unlock without being identified. Our fix is a per-share <strong>HMAC-SHA256 tag</strong> (<code>backend/app/crypto/integrity.py</code>):</p>
+<pre><code>msg = f"share-tag|v1|{vault_id}|{epoch}|{index}|".encode() + share_value
+tag = HMAC-SHA256(key = SHARE_PEPPER, msg)</code></pre>
+<ul>
+  <li>At dealing time the server stores <strong>only the tag</strong> per member, never the share.</li>
+  <li>When a share is submitted, the server recomputes the tag and compares it with <code>hmac.compare_digest</code>. A forged or altered share is rejected <strong>before</strong> it touches the key, and the seat that sent it is named.</li>
+  <li>The tag binds the share to its vault, epoch and seat, so a share cannot be reused in another vault, another epoch, or another seat.</li>
+  <li><strong>Pepper</strong> = the HMAC key, a 32-byte server secret (<code>config._load_pepper</code>). It comes from the <code>SHARE_PEPPER</code> environment variable or is generated once and saved in <code>data/pepper.key</code>. It must stay stable, otherwise every existing share stops verifying. Unlike a salt, a pepper is secret and not stored with the data it protects.</li>
+</ul>
+<p><strong>Why HMAC and not a plain hash?</strong> HMAC is a keyed MAC: without the pepper nobody can compute or check a tag, so a stolen database alone does not let an attacker test guesses offline. It also avoids length-extension issues of raw SHA-256(key || msg).</p>
+
+<h2>3.10 Checksum vs HMAC: typos are not attacks</h2>
+<p>Share format: <code>SSS1-&lt;vault id 10 hex&gt;-&lt;epoch&gt;-&lt;seat&gt;-&lt;value 64 hex&gt;-&lt;checksum 6 hex&gt;</code></p>
+<table>
+  <tr><th></th><th>Checksum (6 hex chars)</th><th>HMAC tag (server)</th></tr>
+  <tr><td>What</td><td>First 24 bits of SHA-256 of the body</td><td>HMAC-SHA256 under the secret pepper</td></tr>
+  <tr><td>Who can compute it</td><td>Anyone</td><td>Only the server</td></tr>
+  <tr><td>Catches</td><td>Accidental typos and truncation</td><td>Deliberate forgery or tampering</td></tr>
+  <tr><td>Counts toward lockout?</td><td>No (codes <code>format</code>, <code>checksum</code>)</td><td>Yes (code <code>forged</code>)</td></tr>
+</table>
+<p>An attacker can always recompute a public checksum after changing the value, so the checksum gives no security. Its only job is usability: a member who mistypes one character gets "Typo detected" and is not punished. See <code>ceremonies.submit</code>: <code>if e.code not in ("format", "checksum"): c.failed_attempts += 1</code>.</p>
+
+<h2>3.11 Constant-time comparison (timing side channel)</h2>
+<p>A normal comparison like <code>a == b</code> stops at the first mismatching byte. If byte 0 is right it takes slightly longer than if byte 0 is wrong. An attacker who measures response times can guess one byte at a time: 256 guesses per byte instead of 2<sup>256</sup> for the whole value. <code>hmac.compare_digest</code> (and <code>secrets.compare_digest</code>) always examines every byte, so the time does not depend on where the mismatch is. We use it for share tags (<code>integrity.verify_share_tag</code>) and ceremony tokens (<code>ceremonies.result</code>, <code>cancel</code>). Also, the server never stores raw shares at all, so there is nothing to leak byte by byte.</p>
+
+<h2>3.12 CSPRNG vs PRNG</h2>
+<ul>
+  <li><strong>PRNG</strong> (Python <code>random</code>, Mersenne Twister): fast and good for simulations, but fully predictable if you know or can guess the seed. Seeding with the current time means an attacker only has to try a few hundred seconds of seeds.</li>
+  <li><strong>CSPRNG</strong> (<code>Crypto.Random.get_random_bytes</code>, <code>secrets</code>): draws from the operating system's entropy source. Outputs cannot be predicted even after seeing earlier outputs.</li>
+</ul>
+<p>Shamir's perfect secrecy <strong>assumes the coefficients and the key are truly random</strong>. With a predictable RNG the attacker skips the shares completely and regenerates the key. The Attack lab does exactly that in about 10 ms with <strong>zero shares</strong>. We use <code>get_random_bytes(32)</code> for keys (<code>vault_crypto.new_master_key</code>), and PyCryptodome's Shamir uses the same CSPRNG for coefficients. IDs and tokens use Python's <code>secrets</code> module.</p>
+
+<h2>3.13 Epochs, rotation and revocation</h2>
+<p>Every vault has an <strong>epoch</strong> number, starting at 1. A <strong>rotation</strong> (needed when a member leaves, a share leaks, or k must change):</p>
+<ol class="steps">
+  <li>needs k <em>current</em> shares (the board must approve);</li>
+  <li>rebuilds the old key and decrypts the contents;</li>
+  <li>generates a <strong>brand-new</strong> random key and re-encrypts with a new AAD (new epoch, new k, new n);</li>
+  <li>deals fresh shares to the new member list and overwrites the HMAC tags;</li>
+  <li>increments the epoch.</li>
+</ol>
+<p>Old shares now fail in two independent ways: their epoch number does not match (code <code>revoked</code>), and their HMAC tags were deleted. Even if someone combined old shares offline, they would get the <em>old</em> key, which no longer decrypts the new ciphertext. This is real revocation, not just a flag in a database.</p>
+<div class="box tip"><span class="label">Detail to mention</span>On rotation the seats are renumbered 1..n in the order of the new member list. After removing Bilal (seat 2), Hamza moves from seat 3 to seat 2. The new share files show the new seat numbers.</div>
+
+<h2>3.14 Key fingerprint, memory wiping, and tokens</h2>
+<ul>
+  <li><strong>Key fingerprint</strong>: <code>SHA-256("fp|" + key)</code> truncated to 16 hex chars (<code>vault_crypto.fingerprint</code>). It identifies a key without revealing it. After an unlock, the result shows the same fingerprint as the vault page, proving the same key was rebuilt. After rotation it changes. The "fp|" prefix is domain separation, so this hash cannot be confused with any other SHA-256 use.</li>
+  <li><strong>Wiping</strong>: keys are kept in a <code>bytearray</code> and zeroed with <code>vault_crypto.wipe</code> in a <code>finally</code> block. This is "best effort": CPython may have made temporary immutable <code>bytes</code> copies we cannot erase. Submitted shares are set to <code>None</code> once a ceremony completes, expires, locks or is cancelled (<code>ceremonies._wipe_shares</code>).</li>
+  <li><strong>Tokens</strong>: opening a ceremony returns a <em>dealer token</em>; submitting a share returns a <em>participant token</em>. Both are 32 random bytes (<code>secrets.token_urlsafe(32)</code>). The server stores only their <strong>SHA-256 hash</strong> and compares in constant time. The browser keeps them in <code>sessionStorage</code> (<code>frontend/src/lib/api.js</code>) and sends them in the <code>X-Ceremony-Token</code> header. Only participants can read the plaintext; only the dealer can cancel, or collect new shares after a rotation.</li>
+</ul>
+
+<h2>3.15 Web security hardening</h2>
+<table>
+  <tr><th>Control</th><th>Where</th><th>What it stops</th></tr>
+  <tr><td>Content-Security-Policy <code>default-src 'self'; script-src 'self'; frame-ancestors 'none'</code> ...</td><td><code>security.py</code> lines 12-16</td><td>XSS script injection from other origins, framing</td></tr>
+  <tr><td>X-Frame-Options: DENY</td><td><code>SecurityHeaders</code></td><td>Clickjacking</td></tr>
+  <tr><td>X-Content-Type-Options: nosniff</td><td><code>SecurityHeaders</code></td><td>MIME sniffing attacks</td></tr>
+  <tr><td>Referrer-Policy: no-referrer</td><td><code>SecurityHeaders</code></td><td>Leaking the ceremony URL to other sites</td></tr>
+  <tr><td>Permissions-Policy (no camera/mic/geo)</td><td><code>SecurityHeaders</code></td><td>Abuse of browser features</td></tr>
+  <tr><td>Cache-Control: no-store on <code>/api</code></td><td><code>SecurityHeaders</code></td><td>Shares or plaintext stored in browser/proxy caches</td></tr>
+  <tr><td>HSTS when behind HTTPS</td><td><code>SecurityHeaders</code></td><td>SSL stripping downgrade</td></tr>
+  <tr><td>Rate limit 120 POST/min per IP</td><td><code>RateLimit</code> lines 34-50</td><td>Online guessing, flooding</td></tr>
+  <tr><td>Input validation with Pydantic (lengths, ranges)</td><td><code>routers/api.py</code> models</td><td>Oversized or malformed input</td></tr>
+  <tr><td>Parameterised SQL (<code>?</code> placeholders)</td><td><code>db.py</code>, <code>vaults.py</code></td><td>SQL injection</td></tr>
+  <tr><td>Path check when serving files</td><td><code>main.py</code> line 65</td><td>Path traversal (<code>../</code>)</td></tr>
+  <tr><td>React auto-escaping</td><td>frontend</td><td>XSS via vault names or plaintext</td></tr>
+  <tr><td>Ceremony lockout, 10 min window</td><td><code>ceremonies.py</code>, <code>config.py</code></td><td>Share fishing, lingering secrets in memory</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h1>4. Architecture and file map</h1>
+<p>The backend is split into layers. Crypto primitives know nothing about HTTP, services know nothing about transport, and routers only translate HTTP to service calls. This separation makes each layer testable on its own.</p>
+<pre class="flow">
+ Browser (React)  ──HTTPS JSON──►  routers/api.py  ──►  services/vaults.py      ──►  crypto/shamir_core.py
+                  ◄──WebSocket───  (ws_router)          services/ceremonies.py       crypto/vault_crypto.py
+                                                        services/lab.py              crypto/integrity.py
+                                                              │                      crypto/toy_field.py
+                                                              ▼
+                                                          db.py (SQLite)   config.py (settings, pepper)
+                                   main.py: app, middleware (security.py), sweeper task, SPA serving</pre>
+
+<h2>Backend files</h2>
+<table>
+  <tr><th style="width:30%">File</th><th>Responsibility and key functions</th></tr>
+  <tr><td><code>backend/app/main.py</code></td><td>Creates the FastAPI app. <code>lifespan</code> opens the DB and starts a <strong>sweeper</strong> task that runs <code>ceremonies.sweep()</code> every 5 s to expire ceremonies and wipe old results. Adds <code>SecurityHeaders</code> and <code>RateLimit</code> middleware. Converts <code>VaultError</code> into JSON <code>{code, message}</code>. Serves the built React app (<code>frontend/dist</code>) for any non-API path (single-page app fallback to <code>index.html</code>). API docs at <code>/api/docs</code>.</td></tr>
+  <tr><td><code>backend/app/config.py</code></td><td>Settings from environment variables: <code>DATA_DIR</code>, <code>CEREMONY_TTL_SECONDS</code> (600), <code>RESULT_TTL_SECONDS</code> (300), <code>MAX_FAILED_ATTEMPTS</code> (5), <code>MAX_MEMBERS</code> (10), <code>MAX_SECRET_BYTES</code> (8192), <code>RATE_LIMIT_PER_MINUTE</code> (120). <code>_load_pepper()</code> loads or creates the HMAC pepper.</td></tr>
+  <tr><td><code>backend/app/security.py</code></td><td><code>SecurityHeaders</code> middleware (CSP and other headers) and <code>RateLimit</code> middleware (sliding 60 s window per IP, POST /api only, returns 429).</td></tr>
+  <tr><td><code>backend/app/db.py</code></td><td>SQLite schema (<code>vaults</code>, <code>members</code>, <code>audit</code>). <code>connect()</code> gives <strong>one connection per thread</strong> (thread-local) with WAL mode. <code>tx()</code> is a transaction context manager (commit or rollback) under a lock. <code>audit()</code> inserts an audit row.</td></tr>
+  <tr><td><code>backend/app/crypto/shamir_core.py</code></td><td><code>split_secret(secret, k, n)</code> and <code>combine_shares(shares)</code> using PyCryptodome Shamir on two halves. <code>encode_share</code>/<code>decode_share</code> for the <code>SSS1-...</code> text format with checksum. <code>validate_params</code> enforces 2 &le; k &le; n &le; 16.</td></tr>
+  <tr><td><code>backend/app/crypto/vault_crypto.py</code></td><td><code>new_master_key()</code> (CSPRNG, bytearray), <code>vault_aad()</code>, <code>seal()</code> (AES-256-GCM encrypt), <code>open_sealed()</code> (decrypt and verify), <code>fingerprint()</code>, <code>wipe()</code>.</td></tr>
+  <tr><td><code>backend/app/crypto/integrity.py</code></td><td><code>share_tag()</code> HMAC-SHA256, <code>verify_share_tag()</code> with <code>hmac.compare_digest</code>, <code>token_hash()</code> SHA-256 of tokens.</td></tr>
+  <tr><td><code>backend/app/crypto/toy_field.py</code></td><td>Educational Shamir over GF(257): <code>eval_poly</code> (Horner's rule), <code>split</code>, <code>interpolate</code> (Lagrange, returns all coefficients), <code>candidates_for</code> (every secret fits). Used by the Attack lab only.</td></tr>
+  <tr><td><code>backend/app/services/vaults.py</code></td><td>Vault lifecycle. <code>create_vault</code>, <code>_deal</code>, <code>get_vault</code>, <code>list_vaults</code>, <code>get_audit</code>, <code>verify_share</code> (all share checks), <code>_reconstruct</code>, <code>unlock</code>, <code>rotate</code>. Defines <code>VaultError(code, message, status)</code>.</td></tr>
+  <tr><td><code>backend/app/services/ceremonies.py</code></td><td>In-memory ceremonies. <code>Ceremony</code> dataclass (status, submissions, events, result, per-ceremony <code>asyncio.Lock</code>). <code>Hub</code> (WebSocket broadcast). <code>create</code>, <code>submit</code>, <code>_complete</code>, <code>result</code>, <code>cancel</code>, <code>_expire</code>, <code>sweep</code>.</td></tr>
+  <tr><td><code>backend/app/services/lab.py</code></td><td>Four attack simulations with vulnerable and patched modes, plus <code>benchmark()</code>. Uses its own <code>LAB_PEPPER</code>; never touches real vaults.</td></tr>
+  <tr><td><code>backend/app/routers/api.py</code></td><td>All REST endpoints and the WebSocket route; Pydantic request models (<code>CreateVault</code>, <code>OpenCeremony</code>, <code>SubmitShare</code>, lab bodies).</td></tr>
+  <tr><td><code>backend/tests/</code></td><td><code>test_crypto.py</code> (9 tests), <code>test_api.py</code> (6), <code>test_concurrency.py</code> (1).</td></tr>
+</table>
+
+<h2>REST and WebSocket API</h2>
+<table>
+  <tr><th>Method and path</th><th>Purpose</th><th>Handler and service</th></tr>
+  <tr><td>GET <code>/api/health</code></td><td>Health check</td><td><code>health</code></td></tr>
+  <tr><td>GET/POST <code>/api/vaults</code></td><td>List vaults / create vault (returns shares once)</td><td><code>vaults.list_vaults</code>, <code>vaults.create_vault</code></td></tr>
+  <tr><td>GET <code>/api/vaults/{id}</code>, <code>/audit</code></td><td>Vault metadata, audit trail</td><td><code>vaults.get_vault</code>, <code>get_audit</code></td></tr>
+  <tr><td>POST <code>/api/vaults/{id}/ceremonies</code></td><td>Open unlock or rotate ceremony, returns dealer token</td><td><code>ceremonies.create</code></td></tr>
+  <tr><td>GET <code>/api/ceremonies/{cid}</code></td><td>Public ceremony state</td><td><code>ceremonies.get</code></td></tr>
+  <tr><td>POST <code>/api/ceremonies/{cid}/shares</code></td><td>Submit share, returns participant token</td><td><code>ceremonies.submit</code></td></tr>
+  <tr><td>GET <code>/api/ceremonies/{cid}/result</code></td><td>Plaintext or new shares (needs <code>X-Ceremony-Token</code>)</td><td><code>ceremonies.result</code></td></tr>
+  <tr><td>POST <code>/api/ceremonies/{cid}/cancel</code></td><td>Cancel (dealer token)</td><td><code>ceremonies.cancel</code></td></tr>
+  <tr><td>POST <code>/api/shares/inspect</code></td><td>Parse a share's format without verifying it</td><td><code>shamir_core.decode_share</code></td></tr>
+  <tr><td>POST <code>/api/lab/threshold</code>, <code>/malicious</code>, <code>/timing</code>, <code>/weak-rng</code>, <code>/api/bench</code></td><td>Attack lab and benchmarks</td><td><code>lab.*</code></td></tr>
+  <tr><td>WS <code>/ws/ceremonies/{cid}</code></td><td>Live state push; client sends "ping" every 25 s</td><td><code>ceremony_ws</code>, <code>Hub</code></td></tr>
+</table>
+
+<h2>Frontend files</h2>
+<table>
+  <tr><th style="width:32%">File</th><th>Role</th></tr>
+  <tr><td><code>src/main.jsx</code></td><td>Router: <code>/</code>, <code>/vaults</code>, <code>/vaults/:id</code>, <code>/ceremony/:cid</code>, <code>/lab</code>, <code>/tradeoffs</code>, <code>/security</code>. Pages are lazy-loaded.</td></tr>
+  <tr><td><code>src/lib/api.js</code></td><td><code>api()</code> fetch wrapper (throws <code>ApiError</code> with server code), <code>tokens</code> store in <code>sessionStorage</code>, <code>wsUrl()</code> (ws: or wss:).</td></tr>
+  <tr><td><code>src/lib/hooks.js</code></td><td><code>useCeremony</code>: loads state, opens WebSocket, auto-reconnects with back-off, pings every 25 s. <code>useNow</code>, <code>useAsync</code>, <code>download</code>.</td></tr>
+  <tr><td><code>src/pages/Home.jsx</code> + <code>components/ProcessExplainer.jsx</code></td><td>Landing page and the animated 6-step explainer (curves through points).</td></tr>
+  <tr><td><code>src/pages/Vaults.jsx</code> + <code>DealSequence.jsx</code>, <code>ShareReveal.jsx</code></td><td>Create form, dealing animation, one-time share display (reveal, copy, download .txt).</td></tr>
+  <tr><td><code>src/pages/VaultDetail.jsx</code></td><td>Stats, members, start ceremony, rotation planner, audit trail.</td></tr>
+  <tr><td><code>src/pages/Ceremony.jsx</code> + <code>VaultDial.jsx</code></td><td>Live room: dial, timer, seats, share entry, error reasons, live log, result panel.</td></tr>
+  <tr><td><code>src/pages/Lab.jsx</code>, <code>Tradeoffs.jsx</code>, <code>Security.jsx</code></td><td>Attack lab UI, binomial model and benchmarks, data-flow animation and threat model.</td></tr>
+  <tr><td><code>components/Tour.jsx</code>, <code>Tip.jsx</code></td><td>Guided tour per page (auto-starts on first visit, stored in <code>localStorage</code>) and glossary tooltips.</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h1>5. Database: what is stored and what is not</h1>
+<p>SQLite file <code>backend/data/vault.db</code> (schema in <code>db.py</code>).</p>
+<table>
+  <tr><th>Table</th><th>Columns</th><th>Notes</th></tr>
+  <tr><td><code>vaults</code></td><td>id, name, description, k, n, epoch, nonce, ciphertext, tag, key_fingerprint, created_at, updated_at, unlock_count</td><td>The encrypted contents plus parameters</td></tr>
+  <tr><td><code>members</code></td><td>vault_id, idx (seat), name, epoch, share_tag</td><td>One HMAC tag per member, never the share</td></tr>
+  <tr><td><code>audit</code></td><td>id, vault_id, ts, event, detail</td><td>created, ceremony_opened, share_accepted, share_rejected (with reason), unlocked, rotated, ceremony_locked / expired / cancelled</td></tr>
+</table>
+<div class="box"><span class="label">Never stored anywhere on disk</span>The master key, any share value, the plaintext after creation, ceremony tokens in clear form, and ceremony state. A thief who copies the whole database gets AES-GCM ciphertext and HMAC tags: nothing usable.</div>
+<p>The file <code>data/pepper.key</code> also lives in the data folder when <code>SHARE_PEPPER</code> is not set. In production the pepper should come from an environment variable or an HSM, not sit next to the database.</p>
+
+<!-- ============================================================ -->
+<h1>6. Complete workflows with code references</h1>
+
+<h2>6.1 Server start-up</h2>
+<ol class="steps">
+  <li><code>uvicorn app.main:app</code> imports <code>config</code>: creates <code>DATA_DIR</code> and loads or creates the pepper.</li>
+  <li><code>lifespan</code> calls <code>db.connect()</code>, which creates the tables and enables WAL mode once.</li>
+  <li>A background <code>sweeper()</code> coroutine runs every 5 s.</li>
+  <li>Routers are mounted. If <code>frontend/dist</code> exists, <code>/assets</code> is served statically and every other path returns <code>index.html</code> so React Router can handle it.</li>
+</ol>
+
+<h2>6.2 Creating a vault (dealing)</h2>
+<p><strong>Frontend:</strong> <code>Vaults.jsx</code> <code>CreateForm.submit</code> sends <code>POST /api/vaults {name, description, secret, members, threshold}</code>.</p>
+<p><strong>Backend:</strong> <code>api.create_vault</code> validates with Pydantic, then calls <code>vaults.create_vault</code>:</p>
+<ol class="steps">
+  <li>Validate: name not empty, secret 1..8192 bytes, members cleaned (<code>_clean_members</code>: non-empty, unique ignoring case, 2..10), 2 &le; k &le; n.</li>
+  <li><code>vault_id = secrets.token_hex(5)</code> (10 hex chars), <code>epoch = 1</code>.</li>
+  <li><code>key = new_master_key()</code>: 32 CSPRNG bytes in a bytearray.</li>
+  <li><code>sealed = seal(key, secret, vault_aad(id, 1, k, n))</code>: AES-256-GCM.</li>
+  <li>In one transaction: insert the vault row (ciphertext, nonce, tag, fingerprint), then <code>_deal</code>: <code>split_secret(key, k, n)</code>, and for each member compute <code>share_tag</code> and insert into <code>members</code>; encode each share as <code>SSS1-...</code>.</li>
+  <li>Audit "created". In <code>finally</code>: <code>wipe(key)</code>.</li>
+  <li>Return the vault metadata and the list of shares. This is the <strong>only time</strong> shares exist outside the members' hands.</li>
+</ol>
+<p><strong>Frontend:</strong> <code>DealSequence</code> replays the 4 steps using real values (fingerprint, ciphertext preview, nonce). Then <code>ShareReveal</code> shows one card per member with Reveal, Copy, Download and "Handed over".</p>
+
+<h2>6.3 Opening an unlock ceremony</h2>
+<ol class="steps">
+  <li>Vault page, "Start ceremony": <code>VaultDetail.startCeremony</code> sends <code>POST /api/vaults/{id}/ceremonies {purpose:"unlock"}</code>.</li>
+  <li><code>ceremonies.create</code>: loads the vault, creates a <code>Ceremony</code> object in the in-memory dict <code>_ceremonies</code> with a random id (<code>token_urlsafe(9)</code>), a snapshot of k, n, epoch and members, <code>expires_at = now + 600</code>, and the SHA-256 hash of a fresh dealer token. Refuses if more than 500 ceremonies are active. Audit "ceremony_opened".</li>
+  <li>The browser saves the dealer token in sessionStorage and navigates to <code>/ceremony/{cid}</code>.</li>
+  <li><code>useCeremony</code> fetches the state and opens <code>WS /ws/ceremonies/{cid}</code>. The server adds the socket to <code>Hub</code> and sends the current state. Other members open the same link on their own devices.</li>
+</ol>
+
+<h2>6.4 Submitting a share: the verification chain</h2>
+<p><code>POST /api/ceremonies/{cid}/shares {member_index, share}</code> goes to <code>ceremonies.submit</code>, which holds the ceremony's <code>asyncio.Lock</code> (so two simultaneous submissions cannot both pass the threshold or double-complete). Checks in order:</p>
+<table>
+  <tr><th>#</th><th>Check</th><th>Where</th><th>Error code</th><th>Counts toward lockout?</th></tr>
+  <tr><td>1</td><td>Ceremony still open</td><td><code>submit</code></td><td><code>closed</code> (409)</td><td>No</td></tr>
+  <tr><td>2</td><td>Seat exists</td><td><code>submit</code></td><td><code>wrong_seat</code></td><td>No</td></tr>
+  <tr><td>3</td><td>Seat has not already submitted</td><td><code>submit</code></td><td><code>duplicate</code> (409)</td><td>No</td></tr>
+  <tr><td>4</td><td>Matches <code>SSS1-...</code> pattern</td><td><code>decode_share</code></td><td><code>format</code></td><td>No</td></tr>
+  <tr><td>5</td><td>Checksum correct</td><td><code>decode_share</code></td><td><code>checksum</code></td><td>No</td></tr>
+  <tr><td>6</td><td>Vault id in share = this vault</td><td><code>verify_share</code></td><td><code>wrong_vault</code></td><td>Yes</td></tr>
+  <tr><td>7</td><td>Epoch in share = current epoch</td><td><code>verify_share</code></td><td><code>revoked</code></td><td>Yes</td></tr>
+  <tr><td>8</td><td>Seat in share = seat chosen</td><td><code>verify_share</code></td><td><code>wrong_seat</code></td><td>Yes</td></tr>
+  <tr><td>9</td><td>HMAC tag matches (constant time)</td><td><code>verify_share</code></td><td><code>forged</code></td><td>Yes</td></tr>
+</table>
+<p>On a counted failure: <code>failed_attempts += 1</code>, audit "share_rejected", log event, broadcast. At 5 failures the status becomes <code>locked</code>, all submitted shares are wiped, audit "ceremony_locked".</p>
+<p>On success: a participant token is generated (its hash stored), the share is kept <strong>only in memory</strong> in <code>submissions</code>, audit "share_accepted" (seat number only), and the new state is broadcast to every connected browser, so the dial fills live everywhere.</p>
+<p><code>verify_share</code> runs in a thread pool (<code>run_in_threadpool</code>) because it does blocking SQLite and crypto work, which keeps the async event loop responsive.</p>
+
+<h2>6.5 Threshold reached: reconstruction</h2>
+<p>When <code>len(submissions) &gt;= k</code>, <code>_complete</code> runs:</p>
+<ol class="steps">
+  <li>Status <code>combining</code>, broadcast.</li>
+  <li><code>vaults.unlock</code>: load the sealed row; <code>_reconstruct</code> calls <code>combine_shares(shares[:k])</code> into a bytearray, then <code>open_sealed</code> with the AAD. If GCM fails, wipe and raise <code>decrypt_failed</code> (409).</li>
+  <li>Record timing, compute fingerprint, <strong>wipe the key</strong>, increment <code>unlock_count</code>, audit "unlocked" with the seats used.</li>
+  <li>Store <code>result = {plaintext}</code> in memory, status <code>complete</code>, <code>result_expires_at = now + 300</code>.</li>
+  <li><code>finally</code>: wipe all submitted shares. Broadcast.</li>
+</ol>
+
+<h2>6.6 Releasing the result</h2>
+<p><code>ResultPanel</code> in <code>Ceremony.jsx</code> calls <code>GET /api/ceremonies/{cid}/result</code> with a participant token. <code>ceremonies.result</code>:</p>
+<ul>
+  <li>Unlock: allowed only if the token hash matches a submitter (<code>forbidden</code> 403 otherwise). Each token is added to <code>released_to</code>; when every participant has read it, the plaintext is set to <code>None</code> ("result_wiped"). If one browser submitted all 3 shares, it reads with every token, so the result is wiped immediately.</li>
+  <li>Rotate: only the dealer token can collect the new shares, exactly once.</li>
+  <li>If already wiped: <code>wiped</code> (410). The sweeper also wipes any result older than 5 minutes.</li>
+</ul>
+
+<h2>6.7 Expiry, cancel, lockout</h2>
+<ul>
+  <li><strong>Expiry</strong>: <code>_expire</code> (called on every <code>get</code> and by the sweeper) sets <code>expired</code> after 10 minutes and wipes shares. The sweeper deletes ceremony objects older than 1 hour.</li>
+  <li><strong>Cancel</strong>: <code>POST .../cancel</code> with the dealer token, only while open; wipes shares, audit "ceremony_cancelled".</li>
+  <li><strong>Lockout</strong>: 5 counted rejections, described above.</li>
+</ul>
+
+<h2>6.8 Rotation workflow</h2>
+<ol class="steps">
+  <li>Vault page, "Plan rotation": edit the member list (remove, rename, add) and choose a new k. "Open rotation ceremony" sends <code>{purpose:"rotate", rekey:{members, k}}</code>. <code>create</code> validates the new list and k up front.</li>
+  <li>k <strong>current</strong> members submit their shares (same verification chain). The page shows "You are approving this change".</li>
+  <li><code>_complete</code> calls <code>vaults.rotate</code>: reconstruct the old key and plaintext, wipe the old key, <code>epoch + 1</code>, new random key, re-seal with the new AAD, update the vault row, <code>_deal</code> new shares (deletes old member rows and tags), audit "rotated ... all epoch N shares revoked", wipe the new key.</li>
+  <li>The dealer's browser fetches the new shares once and shows them with <code>ShareReveal</code>.</li>
+</ol>
+
+<h2>6.9 Live updates (WebSocket)</h2>
+<p>Every state change calls <code>hub.broadcast(cid, {"type":"state","ceremony": c.public()})</code>. <code>public()</code> exposes only safe fields: who has submitted (not their shares), counts, status, events, timestamps, <code>server_time</code>. The client computes the countdown from <code>server_time</code> to avoid clock-skew issues. If the socket drops, <code>useCeremony</code> reconnects with increasing delay (600 ms x retry, up to 5).</p>
+
+<!-- ============================================================ -->
+<h1>7. The Attack lab: how each attack is coded</h1>
+<p>All in <code>backend/app/services/lab.py</code>. Each run creates a throwaway secret; real vaults are never touched.</p>
+
+<h2>7.1 Below-threshold guessing (<code>threshold_privacy</code>)</h2>
+<p><strong>Attack:</strong> steal k - 1 shares and try to narrow down the secret.<br>
+<strong>Code:</strong> splits the chosen secret in GF(257) with <code>toy_field.split</code>. If revealed &lt; k, <code>candidates_for</code> loops over all 257 candidates c and interpolates through (0, c) plus the stolen points: every candidate gives a valid polynomial, so the histogram is flat. If revealed &ge; k, <code>interpolate</code> recovers f(0) exactly. It also measures real AES-GCM trial speed (wrong-key decrypt attempts per second) to estimate brute force of 2<sup>256</sup>.<br>
+<strong>Measured:</strong> 257 of 257 candidates fit; about 34,500 trials/s, so about <strong>10<sup>65</sup> years</strong>.<br>
+<strong>Lesson:</strong> below threshold the shares are useless; at threshold the secret is fully exposed, so k shares must never sit in one place.</p>
+
+<h2>7.2 Malicious share injection (<code>malicious_share</code>)</h2>
+<p><strong>Attack:</strong> during a 3-of-5 unlock, the cheating seat XORs its share with a random 32-byte delta.<br>
+<strong>Naive mode:</strong> combine without checks, so a wrong key (different fingerprint) comes out. GCM refuses to decrypt, but nobody knows who cheated: one member can block every unlock (denial of service).<br>
+<strong>Patched mode:</strong> each share's HMAC tag is verified first; the forged one is rejected and its seat named; a backup member (seat 4) is used; the vault decrypts.</p>
+
+<h2>7.3 Timing side channel (<code>timing_attack</code>)</h2>
+<p><strong>Attack:</strong> a naive server compares the submitted value to a stored 16-byte value with an early-exit loop (<code>naive_equals</code>). For each byte position, try all 256 values, take the median of 7 timings each, and keep the slowest guess.<br>
+<strong>Amplification:</strong> real per-byte differences are nanoseconds, hidden by Python noise, so the lab adds 30 &micro;s per matching byte (<code>PER_BYTE_COST_S</code>). The constant-time version adds the same 30 &micro;s x length every time, so the comparison is fair.<br>
+<strong>Measured:</strong> naive: 3 of 3 bytes recovered, the correct byte leads by about 30 &micro;s, 5,376 queries (a full 32-byte value would take 57,344). <code>compare_digest</code>: 0 of 3 recovered, margins under 0.5 &micro;s.</p>
+
+<h2>7.4 Predictable randomness (<code>weak_rng</code>)</h2>
+<p><strong>Attack:</strong> the dealer generated the key with <code>random.Random(int(time.time())).randbytes(32)</code>. The attacker knows roughly when (within 300 s), tries every seed, and checks each candidate key with AES-GCM.<br>
+<strong>Measured:</strong> key found after a few hundred seeds in about <strong>10 ms with zero shares</strong>. With <code>get_random_bytes</code> no seed works.<br>
+<strong>Lesson:</strong> Shamir is only as strong as its randomness.</p>
+
+<h2>7.5 Benchmarks (<code>benchmark</code>)</h2>
+<p>For n in 3, 5, 8, 12, 16 and several k, it times split, combine and HMAC verify (median of 5), plus AES-GCM round trips for 256 B to 1 MiB.</p>
+
+<!-- ============================================================ -->
+<h1>8. Trade-offs and measured numbers</h1>
+<h2>8.1 Choosing k: availability vs collusion</h2>
+<p>Model (on the Trade-offs page, <code>Tradeoffs.jsx</code> <code>atLeast()</code>): each member is independently reachable with probability p and independently compromised with probability q.</p>
+<pre>P(at least k of n) = Σ_(i=k..n) C(n,i) p^i (1-p)^(n-i)
+Availability = P(at least k reachable)       Breach risk = P(at least k compromised)</pre>
+<table>
+  <tr><th>n = 5, p = 0.85, q = 0.10</th><th>k = 2</th><th>k = 3</th><th>k = 4</th><th>k = 5</th></tr>
+  <tr><td>Can unlock when needed</td><td>99.8%</td><td><strong>97.3%</strong></td><td>83.5%</td><td>44.4%</td></tr>
+  <tr><td>Attackers reach threshold</td><td>8.1%</td><td><strong>0.86%</strong></td><td>0.046%</td><td>0.001%</td></tr>
+</table>
+<p>k = 3 is the balanced choice: a small loss in availability buys about a 10x drop in breach risk compared with k = 2. k = 5 is very safe but fails more than half the time someone is unavailable.</p>
+<p>General rule: a (k, n) scheme tolerates <strong>k - 1 compromised</strong> members and <strong>n - k unavailable</strong> members (the Vaults form shows this line).</p>
+
+<h2>8.2 Measured performance (this laptop, median of 5)</h2>
+<table>
+  <tr><th>Operation</th><th>Result</th></tr>
+  <tr><td>Split, 3 of 5</td><td>0.07 ms</td></tr>
+  <tr><td>Combine, k = 2 / 3 / 5</td><td>0.67 / 0.95 / 1.96 ms</td></tr>
+  <tr><td>Combine, k = 8 / 16 (n = 16)</td><td>3.7 / 11.8 ms (grows with k because of field inversions)</td></tr>
+  <tr><td>HMAC verify of k shares</td><td>about 5-30 &micro;s</td></tr>
+  <tr><td>AES-GCM round trip, 256 B / 1 MiB</td><td>0.06 / 0.78 ms</td></tr>
+  <tr><td>Share size</td><td>32 bytes of value, 91 characters encoded; total share data = 32 x n, independent of vault size</td></tr>
+</table>
+
+<h2>8.3 Other usability trade-offs</h2>
+<ul>
+  <li><strong>10 minute window</strong>: long enough to coordinate several devices, short enough that shares do not linger in memory.</li>
+  <li><strong>Lockout after 5</strong>: stops online guessing; cost is that clumsy members may force a new ceremony (typos do not count, which softens this).</li>
+  <li><strong>Shares shown once</strong>: enforces good handling; cost is that a lost share cannot be re-shown (rotation fixes it if k members remain).</li>
+  <li><strong>Server-side reconstruction</strong>: members just paste a string on any device; cost is that the server sees the key for milliseconds.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h1>9. Threat model and limitations</h1>
+<p><strong>Assets:</strong> vault plaintext, master key, shares. <strong>Trust boundaries:</strong> browser (holds at most its own share), server (trusted while dealing and during a ceremony), database (honest but curious: may be stolen).</p>
+<table>
+  <tr><th>Adversary</th><th>Defence</th><th>Result</th></tr>
+  <tr><td>Thief with up to k - 1 shares</td><td>Perfect secrecy; 256-bit key</td><td>Learns nothing; must brute force 2<sup>256</sup></td></tr>
+  <tr><td>Malicious member</td><td>Per-share HMAC, constant-time check, lockout</td><td>Share rejected, member identified</td></tr>
+  <tr><td>Database thief</td><td>No key or share stored; GCM; HMAC under pepper</td><td>Nothing usable</td></tr>
+  <tr><td>Network attacker</td><td>TLS from host, HSTS, CSP</td><td>No plaintext or shares visible</td></tr>
+  <tr><td>Online guesser</td><td>Rate limit, lockout, short window</td><td>Guessing infeasible</td></tr>
+  <tr><td>Timing attacker</td><td><code>compare_digest</code>, no raw shares stored, GCM has no padding</td><td>No timing signal</td></tr>
+  <tr><td>Departed or leaked member</td><td>Rotation with new epoch and key</td><td>Old shares revoked</td></tr>
+</table>
+<h2>Honest limitations (say these before the examiner does)</h2>
+<ul>
+  <li><strong>Trusted dealer</strong>: the server sees the plaintext when the vault is created and the key during dealing and reconstruction. A fully malicious server is out of scope. Fix: Feldman or Pedersen <em>verifiable secret sharing</em> and client-side reconstruction, or threshold decryption so the key is never assembled.</li>
+  <li><strong>Memory wiping is best effort</strong> in CPython (immutable copies). Production: HSM or a language with guaranteed zeroisation.</li>
+  <li><strong>Single process</strong>: ceremonies are in memory; a restart cancels open ceremonies (vaults are safe). Cannot scale to several workers without shared state, which we avoid on purpose.</li>
+  <li><strong>Rate limiter trusts <code>X-Forwarded-For</code></strong>, which is correct behind a proxy (Render) but spoofable if exposed directly. It is also in-memory per process.</li>
+  <li><strong>No user accounts</strong>: anyone with the ceremony link can view state; possession of a valid share is the authorisation. That matches the threat model (shares are the credentials).</li>
+  <li><strong>Pepper file next to the DB</strong> by default; use the env variable in production.</li>
+  <li>Free-tier hosting disks are ephemeral; vaults vanish on redeploy unless a volume is attached.</li>
+</ul>
+<h2>Future work</h2>
+<ul>
+  <li>Verifiable secret sharing (Feldman/Pedersen) so members can check their own shares.</li>
+  <li>Client-side combine or threshold decryption, so the server never holds the key.</li>
+  <li>Proactive share refresh: re-randomise shares without changing the key.</li>
+  <li>HSM-held pepper, persistent volume, user authentication for the vault list.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h1>10. Testing</h1>
+<p>Run <code>.venv\Scripts\python -m pytest -q</code> in <code>backend</code>: <strong>16 passed</strong>.</p>
+<table>
+  <tr><th>File</th><th>Test</th><th>Proves</th></tr>
+  <tr><td rowspan="9"><code>test_crypto.py</code></td><td><code>test_any_k_subset_reconstructs</code></td><td>Every 3-of-5 subset rebuilds the key</td></tr>
+  <tr><td><code>test_k_minus_one_shares_do_not_reconstruct</code></td><td>2 shares give a wrong key</td></tr>
+  <tr><td><code>test_shares_are_fresh_each_split</code></td><td>Splitting twice gives different shares (randomness)</td></tr>
+  <tr><td><code>test_encode_decode_roundtrip_and_checksum</code></td><td>Share text format and typo detection</td></tr>
+  <tr><td><code>test_invalid_params</code></td><td>k &lt; 2 or k &gt; n rejected</td></tr>
+  <tr><td><code>test_gcm_rejects_wrong_key_and_aad</code></td><td>Wrong key or AAD fails decryption</td></tr>
+  <tr><td><code>test_wipe_zeroes_buffer</code></td><td>Wipe sets all bytes to 0</td></tr>
+  <tr><td><code>test_share_tag_detects_tampering</code></td><td>Any change to a share breaks its HMAC</td></tr>
+  <tr><td><code>test_toy_field_every_secret_consistent...</code></td><td>Perfect secrecy in GF(257)</td></tr>
+  <tr><td rowspan="6"><code>test_api.py</code></td><td><code>test_full_unlock_flow</code></td><td>Create, ceremony, 3 shares (with WebSocket), read result</td></tr>
+  <tr><td><code>test_forged_share_rejected_and_lockout</code></td><td>Forged share rejected; 5 failures lock</td></tr>
+  <tr><td><code>test_typo_does_not_count_as_attack</code></td><td>Checksum errors do not increase failures</td></tr>
+  <tr><td><code>test_rotation_revokes_old_shares</code></td><td>Old shares fail with <code>revoked</code> after rotation</td></tr>
+  <tr><td><code>test_validation_and_headers</code></td><td>Bad input rejected; security headers present</td></tr>
+  <tr><td><code>test_lab_endpoints</code></td><td>All 4 attacks give expected outcomes in both modes</td></tr>
+  <tr><td><code>test_concurrency.py</code></td><td><code>test_parallel_reads_and_writes</code></td><td>60 parallel requests without SQLite errors</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h1>11. Demo questions and answers</h1>
+<p>Answers are written so you can say them out loud. Where useful, the file to open is named.</p>
+<div class="qa-wrap">
+
+<h2>A. Basics and motivation</h2>
+<div class="qa"><div class="q">What problem does your project solve?</div><div class="a">A company's emergency vault must not depend on one person holding the master key. We split the key among 5 board members so that any 3 can unlock it together, and any 2 or fewer learn nothing. This removes the single point of failure (loss, theft, insider abuse) while tolerating up to 2 unavailable members.</div></div>
+<div class="qa"><div class="q">What is a (k, n) threshold scheme?</div><div class="a">A way to split a secret into n shares so that any k shares reconstruct it and any k - 1 reveal nothing. Ours is (3, 5).</div></div>
+<div class="qa"><div class="q">Why not just give each member a piece of the key?</div><div class="a">Pieces leak part of the key (each half-key reduces brute force to 128 bits), and every piece is needed, so one absent member locks the vault forever. Shamir leaks nothing below threshold and lets any k of n succeed.</div></div>
+<div class="qa"><div class="q">Do you split the vault data itself or the key?</div><div class="a">The key. The data is encrypted with AES-256-GCM and only the 32-byte key is split. This keeps shares small (32 bytes each) whatever the vault size, and lets us use a fast, authenticated cipher for the data.</div></div>
+<div class="qa"><div class="q">What technologies did you use and why?</div><div class="a">Python FastAPI for REST and WebSockets; PyCryptodome for Shamir, AES-GCM and the CSPRNG (a maintained, reviewed library rather than our own crypto); Python's hmac and hashlib for HMAC-SHA256; SQLite for storage; React, Vite, Tailwind and Motion for the UI and animations.</div></div>
+
+<h2>B. Shamir mathematics</h2>
+<div class="qa"><div class="q">Explain how Shamir's Secret Sharing works.</div><div class="a">The secret becomes the constant term of a random polynomial of degree k - 1. Each member gets one point (i, f(i)). Any k points determine the polynomial uniquely through Lagrange interpolation, and evaluating it at x = 0 gives the secret. With fewer than k points, every secret is equally possible.</div></div>
+<div class="qa"><div class="q">Why is the degree k - 1?</div><div class="a">A polynomial of degree d needs d + 1 points to be fixed. For k shares to be exactly enough, d + 1 = k, so d = k - 1. For k = 3 we use a parabola.</div></div>
+<div class="qa"><div class="q">Prove that 2 shares reveal nothing when k = 3.</div><div class="a">For any guess c of the secret, the three points (0, c) plus the two known shares define exactly one parabola. So every c is consistent with exactly one polynomial, and because coefficients were chosen uniformly at random, all are equally likely. The attacker's knowledge is the same as with no shares. Our Attack lab shows 257 of 257 candidates fitting in GF(257).</div></div>
+<div class="qa"><div class="q">What is Lagrange interpolation?</div><div class="a">A formula to find the unique polynomial through k points: f(x) = Σ y<sub>j</sub> L<sub>j</sub>(x), where each basis polynomial L<sub>j</sub> is 1 at x<sub>j</sub> and 0 at the other points. We only need f(0), so s = Σ y<sub>j</sub> Π x<sub>m</sub>/(x<sub>m</sub> - x<sub>j</sub>). (Be ready to do the GF(257) example in Section 3.3 on the board.)</div></div>
+<div class="qa"><div class="q">Why use a finite field instead of normal numbers?</div><div class="a">Division must be exact and every value must be equally likely. Real numbers have rounding errors and leak magnitude information; in a finite field, arithmetic is exact and a random coefficient is uniformly distributed, which is what perfect secrecy needs.</div></div>
+<div class="qa"><div class="q">Which field does your system use?</div><div class="a">GF(2<sup>128</sup>), through PyCryptodome's Shamir class: elements are 16-byte strings, addition is XOR. The Attack lab uses GF(257) only so that all candidates can be listed.</div></div>
+<div class="qa"><div class="q">PyCryptodome Shamir only takes 16 bytes. How do you share a 32-byte AES-256 key?</div><div class="a">We split the key into two 16-byte halves and share each with its own random polynomial but the same x-coordinates. Member i gets both halves concatenated, 32 bytes. To combine, we interpolate each half separately and join them. File: <code>shamir_core.py</code> lines 48-69.</div></div>
+<div class="qa"><div class="q">Are the x-coordinates secret?</div><div class="a">No. In Shamir the x-value (seat number) is public; only the y-value is secret. We even print the seat in the share string.</div></div>
+<div class="qa"><div class="q">Why must k be at least 2?</div><div class="a">With k = 1 the polynomial is a constant, so every share equals the secret: no sharing at all. <code>validate_params</code> and the API enforce 2 &le; k &le; n.</div></div>
+<div class="qa"><div class="q">What happens if 4 members submit when k = 3?</div><div class="a">The ceremony completes as soon as the 3rd authentic share arrives (<code>len(submissions) &gt;= k</code>), and only the first k shares are used to combine. A 4th member would find the ceremony closed.</div></div>
+<div class="qa"><div class="q">Why does combine time grow with k but not n?</div><div class="a">Interpolation only uses the k shares submitted. Each Lagrange term needs field inversions, so cost is about k<sup>2</sup>. Splitting grows with n because we evaluate the polynomial n times. Measured: combine 0.95 ms at k = 3, 11.8 ms at k = 16.</div></div>
+
+<h2>C. Cryptographic design choices</h2>
+<div class="qa"><div class="q">Why AES-GCM and not AES-CBC or ECB?</div><div class="a">GCM is authenticated encryption: it detects any change to the ciphertext and, importantly for us, tells us immediately if the reconstructed key is wrong. CBC has no integrity and needs padding, which enables padding-oracle attacks. ECB leaks patterns in the plaintext.</div></div>
+<div class="qa"><div class="q">How do you know the reconstructed key is correct?</div><div class="a">AES-GCM's <code>decrypt_and_verify</code> checks the 16-byte tag. A wrong key fails with an error instead of returning garbage. We also show the key fingerprint, which matches the one on the vault page.</div></div>
+<div class="qa"><div class="q">What is AAD and why do you use it?</div><div class="a">Additional Authenticated Data: data that is not encrypted but is protected by the tag. Ours is "quorum-vault|v1|id|epoch|k|n". It ties the ciphertext to its vault and parameters, so copying ciphertext between vaults or editing k, n or epoch in the database makes decryption fail.</div></div>
+<div class="qa"><div class="q">What is the nonce, and is nonce reuse a risk?</div><div class="a">A 12-byte random value per encryption; GCM breaks badly if a nonce repeats under the same key. Each vault and each rotation uses a fresh random key and a fresh random nonce, so reuse does not happen.</div></div>
+<div class="qa"><div class="q">How is the key generated?</div><div class="a"><code>Crypto.Random.get_random_bytes(32)</code>, which reads the operating system's CSPRNG. See <code>vault_crypto.new_master_key</code>.</div></div>
+<div class="qa"><div class="q">Why do you need HMAC tags if Shamir is already secure?</div><div class="a">Shamir gives secrecy, not integrity. A dishonest member can submit a modified share; interpolation produces a wrong key and nobody can tell who cheated, so one person can block every unlock. The HMAC tag stored at dealing time lets the server reject a bad share before using it and name the seat.</div></div>
+<div class="qa"><div class="q">What is the pepper?</div><div class="a">The secret key for the HMAC share tags, 32 bytes, from the <code>SHARE_PEPPER</code> environment variable or generated once into <code>data/pepper.key</code>. Without it nobody can compute or verify tags, so a stolen database cannot be used to test share guesses. It must stay constant or existing shares stop verifying.</div></div>
+<div class="qa"><div class="q">What is the difference between the checksum and the HMAC?</div><div class="a">The checksum is a public truncated SHA-256 that anyone can compute; it only catches typos, and typos do not count toward lockout. The HMAC needs the secret pepper, so it catches deliberate forgery, which does count.</div></div>
+<div class="qa"><div class="q">Why <code>hmac.compare_digest</code> instead of <code>==</code>?</div><div class="a"><code>==</code> stops at the first different byte, so its time leaks how many leading bytes matched. <code>compare_digest</code> takes the same time regardless. Our Attack lab shows the naive version leaking 3 of 3 bytes and the constant-time one leaking 0.</div></div>
+<div class="qa"><div class="q">Did you implement your own cryptography?</div><div class="a">No. Production paths use PyCryptodome (Shamir, AES-GCM, CSPRNG) and the Python standard library (HMAC, SHA-256, secrets). The only hand-written field arithmetic is <code>toy_field.py</code> in GF(257), used purely for teaching in the Attack lab.</div></div>
+
+<h2>D. Implementation and code</h2>
+<div class="qa"><div class="q">Walk me through what happens when I click "Seal and split".</div><div class="a">The browser posts name, secret, members and k. The server validates, makes a random vault id and a CSPRNG key, encrypts the secret with AES-256-GCM using the AAD, splits the key with Shamir, stores the ciphertext and one HMAC tag per member in a single transaction, writes an audit entry, wipes the key, and returns the shares once. The UI animates these steps and shows the share cards. (<code>vaults.create_vault</code>, <code>_deal</code>.)</div></div>
+<div class="qa"><div class="q">Where are the shares stored?</div><div class="a">Nowhere on the server. They are returned once to the dealer, then live with the members (copied or downloaded as .txt). During a ceremony, submitted shares exist only in process memory and are wiped as soon as it ends.</div></div>
+<div class="qa"><div class="q">What does the server's database contain?</div><div class="a">Vault rows (ciphertext, nonce, GCM tag, key fingerprint, k, n, epoch, counters), member rows (seat, name, epoch, HMAC tag), and the audit log. No key, no shares, no plaintext.</div></div>
+<div class="qa"><div class="q">How does the live ceremony work?</div><div class="a">The ceremony is an in-memory object with a 10-minute expiry. Every browser in the room opens a WebSocket. Each share is submitted by REST; after verification the server broadcasts the new public state to every socket, so all devices see the dial fill. When k shares arrive, the server reconstructs, decrypts, wipes, and broadcasts "complete".</div></div>
+<div class="qa"><div class="q">Why are ceremonies in memory and not in the database?</div><div class="a">So submitted shares never touch disk. A crash or restart simply loses the open ceremony (members submit again); the vault itself is unaffected. The cost is a single-worker deployment.</div></div>
+<div class="qa"><div class="q">How do you stop two members finishing the ceremony at the same moment and reconstructing twice?</div><div class="a">Each ceremony has an <code>asyncio.Lock</code>. <code>submit</code> holds it for the whole check-store-complete sequence, so submissions are processed one at a time.</div></div>
+<div class="qa"><div class="q">Who is allowed to see the decrypted contents?</div><div class="a">Only browsers that submitted a share in that ceremony. Each submission returns a random participant token; the server stores only its hash and checks it in constant time on the result request. The plaintext is wiped once every participant has read it, or after 5 minutes.</div></div>
+<div class="qa"><div class="q">What happens to the vault when someone leaves the board?</div><div class="a">We rotate. k current members approve a new member list and threshold. The server rebuilds the old key, decrypts, creates a new random key, re-encrypts with a new epoch, deals new shares, and replaces the tags. Old shares are rejected with "revoked", and they would only rebuild the old key anyway.</div></div>
+<div class="qa"><div class="q">How did you handle SQLite with FastAPI's threads?</div><div class="a">FastAPI runs sync endpoints in a thread pool, and one shared SQLite connection gave <code>InterfaceError</code> under parallel requests. We use one connection per thread (<code>threading.local</code>), WAL journal mode, and a lock around transactions. A 60-request concurrency test covers it.</div></div>
+<div class="qa"><div class="q">How does the frontend talk to the backend?</div><div class="a"><code>lib/api.js</code> wraps <code>fetch</code> and turns server errors into <code>ApiError</code> with the error code; the UI maps codes to friendly labels ("Wrong seat", "Revoked share"). <code>useCeremony</code> in <code>lib/hooks.js</code> handles the WebSocket and reconnects.</div></div>
+<div class="qa"><div class="q">How is the app deployed?</div><div class="a">A multi-stage Dockerfile builds the React app with Node, then copies it into a Python image that runs uvicorn as a non-root user. <code>render.yaml</code> deploys it on Render with a generated pepper and a health check on <code>/api/health</code>. HTTPS comes from the host.</div></div>
+
+<h2>E. Security and attacks</h2>
+<div class="qa"><div class="q">An attacker steals the whole database. What can they do?</div><div class="a">Nothing useful. They get AES-GCM ciphertext without the key and HMAC tags that cannot be inverted to shares. Without k shares they must brute force a 256-bit key: about 10<sup>65</sup> years at our measured speed.</div></div>
+<div class="qa"><div class="q">Two board members collude. What can they learn?</div><div class="a">Nothing about the key: with k - 1 shares every key is equally likely (information-theoretic). They would need a third member.</div></div>
+<div class="qa"><div class="q">A member submits someone else's share in their own seat. What happens?</div><div class="a">The seat number is inside the share and inside the HMAC message, so it is rejected with "Wrong seat" and counts as a failed attempt. (Demo step: put Bilal's share into Ayesha's seat.)</div></div>
+<div class="qa"><div class="q">Can an attacker forge a share by changing the value and fixing the checksum?</div><div class="a">They can fix the public checksum, but not the HMAC tag, which needs the secret pepper. The share is rejected as "Forged or altered" and counted.</div></div>
+<div class="qa"><div class="q">Can someone brute force shares through the ceremony?</div><div class="a">No. Share values are 256 bits; every bad guess counts; 5 failures lock the ceremony and wipe it; there is a 10 minute window and a per-IP rate limit of 120 POSTs per minute.</div></div>
+<div class="qa"><div class="q">Explain the timing attack in your lab.</div><div class="a">An early-exit comparison takes longer when more leading bytes match. By timing all 256 guesses for each byte and keeping the slowest, the attacker recovers the stored value byte by byte (3 of 3 bytes in our run). With <code>compare_digest</code> the timings are flat and the guesses are random. We amplify the per-byte cost to 30 &micro;s so Python's noise does not hide it.</div></div>
+<div class="qa"><div class="q">Is your real system vulnerable to the timing attack?</div><div class="a">No. It never stores raw shares, only HMAC tags, and compares tags and tokens with constant-time functions.</div></div>
+<div class="qa"><div class="q">Explain the weak RNG attack.</div><div class="a">If the key comes from Python's <code>random</code> seeded with the current time, the attacker tries every second in the last 5 minutes, regenerates each candidate key and tests it with AES-GCM. It finds the key in about 10 ms with zero shares, bypassing Shamir completely. We use the OS CSPRNG, so there is no seed to search.</div></div>
+<div class="qa"><div class="q">What web attacks did you defend against?</div><div class="a">XSS (React escaping plus a strict CSP), clickjacking (X-Frame-Options DENY, frame-ancestors none), MIME sniffing (nosniff), referrer leaks (no-referrer), caching of secrets (no-store), SSL stripping (HSTS behind HTTPS), SQL injection (parameterised queries), path traversal (resolved-path check), oversized input (Pydantic limits), flooding (rate limit).</div></div>
+<div class="qa"><div class="q">What does the audit trail record, and why not the shares?</div><div class="a">Events and seat numbers: created, ceremony opened, share accepted, share rejected with reason, unlocked with seats used, rotated, locked, expired, cancelled. Never share values, because a log is exactly what an attacker would steal.</div></div>
+
+<h2>F. Design decisions and trade-offs</h2>
+<div class="qa"><div class="q">Why did you choose k = 3 for n = 5?</div><div class="a">With members reachable 85% of the time and compromised 10% of the time, k = 3 gives 97.3% availability and 0.86% breach risk. k = 2 is about 10 times riskier (8.1%); k = 5 is available only 44% of the time. k = 3 balances both. The Trade-offs page recomputes this live.</div></div>
+<div class="qa"><div class="q">Why reconstruct on the server instead of in the browser?</div><div class="a">Usability: members only paste a string on any device, and the crypto stays in one reviewed library. The cost is that the server sees the key for a few milliseconds, which is the stated trusted-dealer assumption. Client-side reconstruction or threshold decryption is listed as future work.</div></div>
+<div class="qa"><div class="q">Why show shares only once?</div><div class="a">Because the server never keeps them. Showing them once forces the dealer to hand them out right away and prevents them piling up in one place, which would defeat the threshold.</div></div>
+<div class="qa"><div class="q">Why a 10 minute ceremony window?</div><div class="a">Long enough for members on different devices to join, short enough that submitted shares do not sit in memory. It is configurable with <code>CEREMONY_TTL_SECONDS</code>.</div></div>
+<div class="qa"><div class="q">Why don't typos count toward lockout?</div><div class="a">A tired board member mistyping one character should not lock the whole ceremony. The public checksum separates typos (format and checksum codes, not counted) from real attacks (HMAC failure, counted).</div></div>
+
+<h2>G. Tricky and "what if" questions</h2>
+<div class="qa"><div class="q">What if a member loses their share?</div><div class="a">If at least k members still have theirs, run a rotation: the k members approve and everyone gets new shares. If fewer than k shares remain, the vault is lost forever. That is the price of no single person being able to recover it.</div></div>
+<div class="qa"><div class="q">What if the server restarts during a ceremony?</div><div class="a">The ceremony and any submitted shares are lost from memory, which is safe. The vault is unchanged in SQLite. Members open a new ceremony and submit again.</div></div>
+<div class="qa"><div class="q">Can the server operator read the vault?</div><div class="a">In our threat model the server is trusted during dealing and ceremonies: it sees the plaintext at creation and the key during an unlock. Between ceremonies it holds nothing usable. Protecting against a malicious server needs verifiable secret sharing and client-side or threshold decryption, which we list as future work.</div></div>
+<div class="qa"><div class="q">What if the pepper is lost or changed?</div><div class="a">All HMAC tags stop matching, so every share is rejected as forged. The ciphertext is still intact, but the server would refuse shares. That is why the pepper must be stable and backed up, and why Render generates it once as an environment variable.</div></div>
+<div class="qa"><div class="q">Isn't the key fingerprint a leak?</div><div class="a">No. It is 64 bits of SHA-256 over "fp|" plus the key. SHA-256 is one-way, so it cannot be reversed to the key; it only lets humans confirm that the same key was rebuilt or that rotation changed it.</div></div>
+<div class="qa"><div class="q">Is wiping memory in Python effective?</div><div class="a">Partly. We zero the <code>bytearray</code> buffers we control, but CPython may have created temporary immutable copies we cannot clear. We state this as a limitation; production would use an HSM or a language with guaranteed zeroisation.</div></div>
+<div class="qa"><div class="q">Anyone with the ceremony link can see who submitted. Is that a problem?</div><div class="a">The public state shows only names, seat status and counts, never shares or contents. Reading the result requires a participant token, and contributing requires a valid share, so the link alone gives no power.</div></div>
+<div class="qa"><div class="q">Can the rate limiter be bypassed?</div><div class="a">It reads <code>X-Forwarded-For</code>, which is correct behind a trusted proxy like Render but spoofable if the app is exposed directly. Even so, the ceremony lockout (5 failures) and 256-bit share space make online guessing infeasible. Hardening the limiter is a known improvement.</div></div>
+<div class="qa"><div class="q">What would you improve with more time?</div><div class="a">Feldman/Pedersen verifiable secret sharing, client-side reconstruction or threshold decryption, proactive share refresh, an HSM for the pepper, user authentication, and a shared store so the app can scale beyond one worker.</div></div>
+<div class="qa"><div class="q">What was the hardest part?</div><div class="a">Pick one and tell it as a story: the 16-byte limit (solved with two halves), SQLite thread errors (per-thread connections and WAL), making a nanosecond timing leak visible (30 &micro;s amplification and medians), or separating typos from attacks (public checksum vs secret HMAC).</div></div>
+</div>
+
+<!-- ============================================================ -->
+<h1>12. Demo script and checklist</h1>
+<h2>Before the demo</h2>
+<ul>
+  <li>Start the server, open <code>http://localhost:8000</code>, and keep <code>/api/docs</code> in another tab.</li>
+  <li>Optional second device: start with <code>--host 0.0.0.0</code>, open <code>http://&lt;laptop IP&gt;:8000</code> on a phone on the same Wi-Fi (allow Python through Windows Firewall).</li>
+  <li>Run the tests once and keep the "16 passed" output visible.</li>
+  <li>Have the code open in VS Code at <code>shamir_core.py</code>, <code>vaults.py</code> and <code>ceremonies.py</code>.</li>
+  <li>Do one full rehearsal; it takes about 3 minutes.</li>
+</ul>
+<h2>Script (about 3 to 5 minutes)</h2>
+<ol class="steps">
+  <li><strong>How it works</strong>: let the explainer play. Pause on step 4: "two points, many parabolas, every secret possible". Step 5: "the third point fixes the curve".</li>
+  <li><strong>Vaults</strong>: keep the defaults (5 members, 3 of 5) and click <em>Seal and split</em>. Narrate the 4 dealing steps. Show the warning "shown once", reveal one share, and point at the parts of <code>SSS1-vault-epoch-seat-value-checksum</code>. Download a share file.</li>
+  <li><strong>Vault page</strong>: point out that the server stores only ciphertext, a fingerprint and tags. Click <em>Start ceremony</em>, then <em>Copy room link</em> and open it on a second device.</li>
+  <li><strong>Attack in the ceremony</strong>: paste Bilal's share into Ayesha's seat to get <em>Wrong seat</em>. Change one character to get <em>Typo detected</em> (not counted).</li>
+  <li><strong>Unlock</strong>: submit seats 2, 4, 5. The dial fills live on both devices; the vault opens; the fingerprint matches the vault page.</li>
+  <li><strong>Rotate</strong>: back to the vault, <em>Plan rotation</em>, remove a member, open the rotation ceremony, approve with 3 shares, show the new shares and epoch 2. Start a new unlock ceremony and submit an old share: <em>Revoked</em>.</li>
+  <li><strong>Attack lab</strong>: run each attack in vulnerable mode, then patched mode.</li>
+  <li><strong>Trade-offs</strong>: move the sliders, explain why k = 3.</li>
+  <li><strong>Security model</strong>: the data-flow animation and the stated limitations.</li>
+</ol>
+<h2>If something goes wrong</h2>
+<table>
+  <tr><th>Symptom</th><th>Fix</th></tr>
+  <tr><td>Page will not load</td><td>Server not running, or wrong port. Check the terminal; restart uvicorn.</td></tr>
+  <tr><td>"Ceremony not found"</td><td>The server restarted or 1 hour passed. Open a new ceremony.</td></tr>
+  <tr><td>"Expired"</td><td>10 minutes passed. Open a new ceremony.</td></tr>
+  <tr><td>"Only members who submitted a share can read the contents"</td><td>You are on a device that did not submit. Read on a submitting device.</td></tr>
+  <tr><td>"Already wiped" after refresh</td><td>Correct behaviour: every participant already read it.</td></tr>
+  <tr><td>Phone cannot connect</td><td>Use <code>--host 0.0.0.0</code>, same Wi-Fi, allow Python in the firewall.</td></tr>
+  <tr><td>Locked ceremony</td><td>5 counted rejections. Open a new one; that is the feature working.</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h1>13. One-page cheat sheet</h1>
+<table class="cheat">
+  <tr><th style="width:34%">Fact</th><th>Value</th></tr>
+  <tr><td>Scheme</td><td>Shamir (k, n) = (3, 5); polynomial degree k - 1 = 2; secret = f(0)</td></tr>
+  <tr><td>Field</td><td>GF(2<sup>128</sup>) via PyCryptodome; GF(257) for the lab only</td></tr>
+  <tr><td>Key</td><td>AES-256, 32 bytes from <code>get_random_bytes</code>, split as two 16-byte halves with shared x</td></tr>
+  <tr><td>Vault encryption</td><td>AES-256-GCM, 12-byte nonce, 16-byte tag, AAD = quorum-vault|v1|id|epoch|k|n</td></tr>
+  <tr><td>Share format</td><td>SSS1-vault(10 hex)-epoch-seat-value(64 hex)-checksum(6 hex) = 91 chars</td></tr>
+  <tr><td>Share tag</td><td>HMAC-SHA256(pepper, "share-tag|v1|id|epoch|seat|" + value), compare_digest</td></tr>
+  <tr><td>Tokens</td><td>token_urlsafe(32); server stores SHA-256; header X-Ceremony-Token</td></tr>
+  <tr><td>Fingerprint</td><td>SHA-256("fp|" + key)[:16 hex]</td></tr>
+  <tr><td>Ceremony window / result life</td><td>600 s / 300 s; sweeper every 5 s; objects removed after 1 h</td></tr>
+  <tr><td>Lockout</td><td>5 counted failures (not format or checksum)</td></tr>
+  <tr><td>Limits</td><td>2-10 members, secret &le; 8192 bytes, 120 POST/min/IP, &le; 500 active ceremonies</td></tr>
+  <tr><td>Rejection codes</td><td>format, checksum, wrong_vault, revoked, wrong_seat, forged, duplicate, closed, rate_limited</td></tr>
+  <tr><td>Perfect secrecy proof</td><td>k - 1 points + (0, c) = k points, unique polynomial for every c</td></tr>
+  <tr><td>Brute force with k - 1 shares</td><td>2<sup>256</sup> keys, about 34,500 trials/s, about 10<sup>65</sup> years</td></tr>
+  <tr><td>Timing attack</td><td>Naive: 3/3 bytes, ~30 &micro;s lead, 5,376 queries; compare_digest: 0/3, &lt;0.5 &micro;s</td></tr>
+  <tr><td>Weak RNG</td><td>Time seed found in ~10 ms, 0 shares; CSPRNG: none found</td></tr>
+  <tr><td>Threshold model (p=0.85, q=0.10)</td><td>k=2: 99.8% / 8.1%; <strong>k=3: 97.3% / 0.86%</strong>; k=5: 44% / 0.001%</td></tr>
+  <tr><td>Speed</td><td>split 0.07 ms; combine ~1 ms (k=3), 11.8 ms (k=16); AES-GCM 1 MiB 0.8 ms</td></tr>
+  <tr><td>Tolerance</td><td>k - 1 compromised members, n - k unavailable members</td></tr>
+  <tr><td>Tests</td><td>16 passed (9 crypto, 6 API, 1 concurrency)</td></tr>
+  <tr><td>Key files</td><td>crypto/shamir_core.py, vault_crypto.py, integrity.py, toy_field.py; services/vaults.py, ceremonies.py, lab.py; routers/api.py; security.py; db.py; config.py; main.py</td></tr>
+  <tr><td>Main limitation</td><td>Trusted dealer (server sees the key during dealing and ceremonies); fix: VSS + client-side/threshold decryption</td></tr>
+</table>
+
+</body>
+</html>

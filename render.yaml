@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: quorum-vault
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: SHARE_PEPPER
+        generateValue: true
