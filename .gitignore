@@ -44,6 +44,10 @@ desktop.ini
 ~$*
 Screenshot*.png
 
+# Local report/slide build tooling (report PDF lives in docs/)
+report-build/
+presentation/
+
 # Generated launch-video output (large, not part of the app)
 brag-output/
 brag-output-*/

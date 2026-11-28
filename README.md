@@ -8,6 +8,7 @@ A master AES-256 key protects a vault. The key is split among 5 board members so
 
 - Live demo: https://quorum-vault.onrender.com (free tier: the first visit after idle can take up to a minute to wake)
 - API docs (OpenAPI): https://quorum-vault.onrender.com/api/docs
+- Technical report: [docs/Quorum-Vault-Technical-Report.pdf](docs/Quorum-Vault-Technical-Report.pdf)
 
 ## Features
 
@@ -37,6 +38,7 @@ backend/
   app/routers/api.py REST + WebSocket endpoints
   app/security.py   security headers, rate limiting
   tests/            pytest suite (crypto, API flows, concurrency)
+docs/Quorum-Vault-Technical-Report.pdf  technical report (PDF)
 docs/technical-report.md  report source with diagrams
 ```
 
@@ -112,4 +114,4 @@ Notes: run a **single worker**, because ceremonies live in process memory by des
 
 ## Security summary
 
-See [docs/technical-report.md](docs/technical-report.md) for the full threat model, data flow diagrams and analysis. In short: the database never contains a key or a share; fewer than k shares are information-theoretically useless; forged shares are rejected before reconstruction; the key exists only in memory for the few milliseconds of a ceremony. Main stated limitation: the server is a trusted dealer during dealing and reconstruction.
+See the [technical report (PDF)](docs/Quorum-Vault-Technical-Report.pdf) for the full threat model, data flow diagrams and analysis. In short: the database never contains a key or a share; fewer than k shares are information-theoretically useless; forged shares are rejected before reconstruction; the key exists only in memory for the few milliseconds of a ceremony. Main stated limitation: the server is a trusted dealer during dealing and reconstruction.
