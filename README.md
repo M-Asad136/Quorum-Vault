@@ -6,8 +6,8 @@ FAST-NUCES Islamabad. Team: 24i-2122, 24i-2120, 24i-2089.
 
 A master AES-256 key protects a vault. The key is split among 5 board members so that any 3 of them, submitting their shares together in a live ceremony, can unlock it, while any 2 learn nothing about it.
 
-- Live demo: _add hosted URL here_
-- API docs (OpenAPI): `/api/docs` on any running instance
+- Live demo: https://quorum-vault.onrender.com (free tier: the first visit after idle can take up to a minute to wake)
+- API docs (OpenAPI): https://quorum-vault.onrender.com/api/docs
 
 ## Features
 
