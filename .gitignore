@@ -1,4 +1,4 @@
-# ---- Python ----
+# Python
 __pycache__/
 *.py[cod]
 .venv/
@@ -9,7 +9,7 @@ env/
 htmlcov/
 *.egg-info/
 
-# ---- Runtime data (local vault DB and HMAC pepper: never commit) ----
+# Runtime data (local vault DB and HMAC pepper: never commit) 
 backend/data/
 *.db
 *.db-shm
@@ -17,18 +17,18 @@ backend/data/
 *.sqlite3
 pepper.key
 
-# ---- Node / frontend ----
+# Node / frontend
 node_modules/
 frontend/dist/
 .vite/
 npm-debug.log*
 
-# ---- Secrets / env ----
+# Secrets / env
 .env
 .env.*
 !.env.example
 
-# ---- Editors / OS ----
+# Editors / OS
 .vscode/
 .idea/
 *.swp
@@ -37,14 +37,13 @@ Thumbs.db
 desktop.ini
 
 # ---- Local tooling ----
-.claude/
 *.log
 
-# ---- Course handouts and screenshots stay out of the public repo ----
+# Course handouts and screenshots stay out of the public repo
 *.docx
 ~$*
 Screenshot*.png
 
-# ---- Generated launch-video output (large, not part of the app) ----
+# Generated launch-video output (large, not part of the app)
 brag-output/
 brag-output-*/
