@@ -48,6 +48,9 @@ Screenshot*.png
 report-build/
 presentation/
 
+# Personal study guides (not a course deliverable)
+docs/guides/
+
 # Generated launch-video output (large, not part of the app)
 brag-output/
 brag-output-*/
